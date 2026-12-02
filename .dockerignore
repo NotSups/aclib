@@ -1,0 +1,7 @@
+__pycache__/
+python/
+data/
+.git/
+probe_*.py
+*.ico
+run.bat

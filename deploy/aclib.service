@@ -1,0 +1,21 @@
+[Unit]
+Description=ACLib Vinted bench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=aclib
+Group=aclib
+WorkingDirectory=/opt/aclib
+EnvironmentFile=/etc/aclib.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 /opt/aclib/app.py
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/aclib
+
+[Install]
+WantedBy=multi-user.target

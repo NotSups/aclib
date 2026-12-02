@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vinted Bench — olliE</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="glow glow-a"></div>
+<div class="glow glow-b"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="mark">oE</div>
+    <div class="brand-text">
+      <span class="wordmark">VINTED BENCH</span>
+      <span class="sub">sniper d'annonces · localhost</span>
+    </div>
+  </div>
+  <div class="top-right">
+    <div class="status" id="status-pill">
+      <span class="dot"></span>
+      <span id="status-label">à l'arrêt</span>
+    </div>
+    <button class="btn primary" id="toggle">Lancer la chasse</button>
+  </div>
+</header>
+
+<main class="layout">
+  <aside class="panel config">
+    <h2>Réglages</h2>
+
+    <div class="field">
+      <label>Mode</label>
+      <div class="segmented" id="mode">
+        <button data-mode="targeted" class="active">Ciblé</button>
+        <button data-mode="global">Global</button>
+      </div>
+      <p class="hint" id="mode-hint">Surveille une catégorie précise.</p>
+    </div>
+
+    <div class="field" id="cat-field">
+      <label for="category">Catégorie</label>
+      <select id="category"></select>
+      <input id="custom-cat" class="hidden" placeholder="ID catalogue (ex: 1904)">
+    </div>
+
+    <div class="field">
+      <label for="search">Recherche <span class="opt">optionnel</span></label>
+      <input id="search" placeholder="ex: levi's 501">
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="price-from">Prix min €</label>
+        <input id="price-from" type="number" min="0" value="0">
+      </div>
+      <div class="field">
+        <label for="price-to">Prix max €</label>
+        <input id="price-to" type="number" min="0" value="40">
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="min-profit">Profit min estimé €</label>
+      <input id="min-profit" type="number" min="0" value="8">
+    </div>
+
+    <div class="field">
+      <label for="poll">Intervalle (secondes, min 5)</label>
+      <input id="poll" type="number" min="5" max="600" value="5">
+    </div>
+
+    <div class="field">
+      <label for="webhook">Webhook Discord <span class="opt">optionnel</span></label>
+      <input id="webhook" placeholder="https://discord.com/api/webhooks/...">
+    </div>
+
+    <button class="btn ghost" id="apply">Appliquer</button>
+    <p class="hint" id="apply-hint">Applique et relance la chasse avec ces réglages.</p>
+    <p class="hint error hidden" id="last-error"></p>
+  </aside>
+
+  <section class="feed">
+    <div class="stats">
+      <div class="stat">
+        <span class="stat-label">Annonces scannées</span>
+        <span class="stat-value" id="stat-scanned">0</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Deals trouvés</span>
+        <span class="stat-value" id="stat-deals">0</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Meilleur profit</span>
+        <span class="stat-value accent" id="stat-best">0 €</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">En ligne depuis</span>
+        <span class="stat-value" id="stat-uptime">—</span>
+      </div>
+    </div>
+
+    <div class="feed-head">
+      <h2>Flux d'opportunités</h2>
+      <div class="tabs" id="tabs">
+        <button data-filter="all" class="active">Tous</button>
+        <button data-filter="targeted">Ciblé</button>
+        <button data-filter="global">Global</button>
+      </div>
+    </div>
+
+    <div class="deals" id="deals"></div>
+
+    <section class="old-section">
+      <div class="old-head">
+        <div>
+          <h2>Occasions ≥ 24 h</h2>
+          <p class="old-sub">Annonces en ligne depuis au moins un jour, triées par profit.</p>
+        </div>
+        <div class="old-status" id="old-status">en attente</div>
+      </div>
+      <div class="scanbar"><i id="old-bar"></i></div>
+      <div class="deals old-deals" id="old-deals"></div>
+    </section>
+  </section>
+</main>
+
+<div class="toasts" id="toasts"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

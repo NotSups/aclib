@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: aclib
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: ACLIB_DB
+        value: /data/deals.db
+      - key: ACLIB_USER
+        sync: false
+      - key: ACLIB_PASS
+        sync: false
