@@ -29,10 +29,13 @@ AUTH_ON = bool(AUTH_USER and AUTH_PASS)
 engine = SniperEngine(DB_PATH)
 
 CATEGORIES = [
-    {"id": "", "label": "Toutes categories"},
+    {"id": "", "label": "Toutes catégories"},
     {"id": "1904", "label": "Femmes"},
     {"id": "2050", "label": "Hommes"},
     {"id": "1198", "label": "Enfants"},
+    {"id": "1910", "label": "Maison"},
+    {"id": "1911", "label": "Électronique"},
+    {"id": "1912", "label": "Loisirs"},
 ]
 
 
@@ -110,6 +113,13 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(("%X\r\n" % len(payload)).encode() + payload + b"\r\n")
         self.wfile.flush()
 
+    def _body_json(self):
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            return json.loads(self.rfile.read(n) or b"{}")
+        except (ValueError, json.JSONDecodeError):
+            return None
+
     # ---------- GET ----------
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
@@ -127,6 +137,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(CATEGORIES)
         if p == "/api/state":
             return self._json(engine.state())
+        if p == "/api/listings":
+            q = urllib.parse.parse_qs(u.query)
+            try:
+                limit = int(q.get("limit", ["200"])[0])
+            except ValueError:
+                limit = 200
+            return self._json(engine.listings(limit))
         if p == "/api/deals":
             q = urllib.parse.parse_qs(u.query)
             try:
@@ -137,6 +154,8 @@ class Handler(BaseHTTPRequestHandler):
             if section not in ("live", "old"):
                 section = "live"
             return self._json(engine.deals(limit, section))
+        if p == "/api/diag":
+            return self._json(engine.diagnose())
         if p == "/api/stream":
             return self._stream()
         return self._json({"error": "not found"}, 404)
@@ -147,10 +166,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._auth_ok():
             return self._unauthorized()
         if u.path == "/api/start":
-            try:
-                n = int(self.headers.get("Content-Length", 0))
-                cfg = json.loads(self.rfile.read(n) or b"{}")
-            except (ValueError, json.JSONDecodeError):
+            cfg = self._body_json()
+            if cfg is None:
                 return self._json({"error": "bad json"}, 400)
             engine.start(cfg)
             return self._json(engine.state())
@@ -167,11 +184,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Transfer-Encoding", "chunked")
         self.send_header("Connection", "keep-alive")
         self.end_headers()
-        last = engine.latest_seq()
+        last_listing = engine.latest_seq()
+        last_deal = engine.latest_deal_seq()
         try:
             while True:
-                for d in engine.deals_since(last):
-                    last = d["seq"]
+                for d in engine.listings_since(last_listing):
+                    last_listing = d["seq"]
+                    self._chunk(
+                        "event: listing\ndata: %s\n\n" % json.dumps(d, ensure_ascii=False)
+                    )
+                for d in engine.deals_since(last_deal):
+                    last_deal = d["seq"]
                     self._chunk(
                         "event: deal\ndata: %s\n\n" % json.dumps(d, ensure_ascii=False)
                     )
@@ -190,6 +213,8 @@ def main():
     print("Vinted Bench -> http://%s:%d" % (shown, PORT))
     print("db -> %s" % DB_PATH)
     print("auth -> %s" % ("on" if AUTH_ON else "off"))
+    if engine.autostart():
+        print("chasse -> autostart")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -3,24 +3,26 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Vinted Bench — olliE</title>
+<title>Vinted Sniper — flux d'annonces</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<div class="glow glow-a"></div>
-<div class="glow glow-b"></div>
+<div class="bg-grid"></div>
+<div class="aurora aurora-a"></div>
+<div class="aurora aurora-b"></div>
 
 <header class="topbar">
   <div class="brand">
-    <div class="mark">oE</div>
+    <div class="mark">V</div>
     <div class="brand-text">
-      <span class="wordmark">VINTED BENCH</span>
-      <span class="sub">sniper d'annonces · localhost</span>
+      <span class="wordmark">VINTED SNIPER</span>
+      <span class="sub">flux temps réel · achat-revente</span>
     </div>
   </div>
+
   <div class="top-right">
     <div class="status" id="status-pill">
       <span class="dot"></span>
@@ -30,9 +32,12 @@
   </div>
 </header>
 
-<main class="layout">
+<main class="shell">
   <aside class="panel config">
-    <h2>Réglages</h2>
+    <div class="panel-head">
+      <h2>Réglages</h2>
+      <button class="mini" id="diag" title="Tester la connexion Vinted">test</button>
+    </div>
 
     <div class="field">
       <label>Mode</label>
@@ -40,7 +45,7 @@
         <button data-mode="targeted" class="active">Ciblé</button>
         <button data-mode="global">Global</button>
       </div>
-      <p class="hint" id="mode-hint">Surveille une catégorie précise.</p>
+      <p class="hint" id="mode-hint">Une catégorie précise, toutes les nouvelles annonces.</p>
     </div>
 
     <div class="field" id="cat-field">
@@ -61,18 +66,36 @@
       </div>
       <div class="field">
         <label for="price-to">Prix max €</label>
-        <input id="price-to" type="number" min="0" value="40">
+        <input id="price-to" type="number" min="0" value="60">
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="min-profit">Profit min €</label>
+        <input id="min-profit" type="number" min="0" value="8">
+      </div>
+      <div class="field">
+        <label for="pages">Pages à scanner</label>
+        <input id="pages" type="number" min="1" max="10" value="1">
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="poll">Intervalle (s)</label>
+        <input id="poll" type="number" min="3" max="600" value="5">
+      </div>
+      <div class="field">
+        <label for="resale">Décote revente</label>
+        <input id="resale" type="number" min="0.3" max="1.2" step="0.01" value="0.85">
       </div>
     </div>
 
     <div class="field">
-      <label for="min-profit">Profit min estimé €</label>
-      <input id="min-profit" type="number" min="0" value="8">
-    </div>
-
-    <div class="field">
-      <label for="poll">Intervalle (secondes, min 5)</label>
-      <input id="poll" type="number" min="5" max="600" value="5">
+      <label for="rpm">Débit max <span class="opt">req/min</span></label>
+      <input id="rpm" type="number" min="4" max="60" value="20">
+      <p class="hint">20 = testé sans blocage. Monte à 30 seulement si Vinted ne temporise pas.</p>
     </div>
 
     <div class="field">
@@ -80,19 +103,33 @@
       <input id="webhook" placeholder="https://discord.com/api/webhooks/...">
     </div>
 
+    <label class="check">
+      <input type="checkbox" id="scan-old">
+      <span>Scanner les annonces de plus de 24 h</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" id="autostart" checked>
+      <span>Relancer au démarrage du serveur</span>
+    </label>
+
     <button class="btn ghost" id="apply">Appliquer</button>
-    <p class="hint" id="apply-hint">Applique et relance la chasse avec ces réglages.</p>
+    <p class="hint" id="apply-hint">Relance la chasse avec ces réglages.</p>
     <p class="hint error hidden" id="last-error"></p>
+    <pre class="diag hidden" id="diag-out"></pre>
   </aside>
 
   <section class="feed">
     <div class="stats">
       <div class="stat">
-        <span class="stat-label">Annonces scannées</span>
+        <span class="stat-label">Annonces suivies</span>
         <span class="stat-value" id="stat-scanned">0</span>
       </div>
       <div class="stat">
-        <span class="stat-label">Deals trouvés</span>
+        <span class="stat-label">Nouvelles / min</span>
+        <span class="stat-value accent" id="stat-new">0</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Deals détectés</span>
         <span class="stat-value" id="stat-deals">0</span>
       </div>
       <div class="stat">
@@ -100,29 +137,37 @@
         <span class="stat-value accent" id="stat-best">0 €</span>
       </div>
       <div class="stat">
-        <span class="stat-label">En ligne depuis</span>
-        <span class="stat-value" id="stat-uptime">—</span>
+        <span class="stat-label">Cycle</span>
+        <span class="stat-value small" id="stat-cycle">—</span>
       </div>
     </div>
 
     <div class="feed-head">
-      <h2>Flux d'opportunités</h2>
       <div class="tabs" id="tabs">
-        <button data-filter="all" class="active">Tous</button>
-        <button data-filter="targeted">Ciblé</button>
-        <button data-filter="global">Global</button>
+        <button data-tab="new" class="active">Nouvelles annonces</button>
+        <button data-tab="deals">Deals</button>
+        <button data-tab="old">24 h +</button>
       </div>
+      <div class="feed-tools">
+        <input id="filter" class="filter-input" placeholder="Filtrer marque, titre…">
+        <span class="count" id="feed-count">0</span>
+      </div>
+    </div>
+
+    <div class="ticker" id="ticker">
+      <span class="ticker-label">FLUX</span>
+      <div class="ticker-track" id="ticker-track"></div>
     </div>
 
     <div class="deals" id="deals"></div>
 
-    <section class="old-section">
+    <section class="old-section hidden" id="old-section">
       <div class="old-head">
         <div>
           <h2>Occasions ≥ 24 h</h2>
-          <p class="old-sub">Annonces en ligne depuis au moins un jour, triées par profit.</p>
+          <p class="old-sub">Annonces déjà en ligne, triées par profit estimé.</p>
         </div>
-        <div class="old-status" id="old-status">en attente</div>
+        <div class="old-status" id="old-status">désactivé</div>
       </div>
       <div class="scanbar"><i id="old-bar"></i></div>
       <div class="deals old-deals" id="old-deals"></div>

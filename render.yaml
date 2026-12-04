@@ -7,6 +7,12 @@ services:
     envVars:
       - key: ACLIB_DB
         value: /data/deals.db
+      - key: ACLIB_AUTOSTART
+        value: "1"
+      - key: ACLIB_COOKIE
+        sync: false
+      - key: ACLIB_RPM
+        value: "20"
       - key: ACLIB_USER
         sync: false
       - key: ACLIB_PASS

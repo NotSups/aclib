@@ -1,30 +1,30 @@
 const $ = (s) => document.querySelector(s);
 const fmtEUR = new Intl.NumberFormat("fr-FR", { style: "currency", currency: "EUR" });
+const fmtNum = new Intl.NumberFormat("fr-FR");
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
   );
 
-let state = { running: false, stats: { scanned: 0, deals: 0, best: 0 }, config: {} };
+let state = { running: false, stats: {}, config: {}, old: {} };
+let listings = [];
 let deals = [];
 let oldDeals = [];
-let oldFlash = 0;
-let filter = "all";
+let tab = "new";
 let mode = "targeted";
+let filterText = "";
 let lastSeq = 0;
-const REVEAL_MS = 1000;   // un item révélé par seconde, jamais de rafale
+let lastDealSeq = 0;
+let tickerItems = [];
 
 async function api(path, opts = {}) {
-  const r = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...opts,
-  });
+  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return r.json();
 }
 
-/* ---------- config UI ---------- */
+/* ---------- config ---------- */
 async function loadCategories() {
   const cats = await api("/api/categories");
   const sel = $("#category");
@@ -42,8 +42,8 @@ function setMode(m) {
   $("#cat-field").classList.toggle("hidden", m === "global");
   $("#mode-hint").textContent =
     m === "targeted"
-      ? "Surveille une catégorie précise."
-      : "Scanne tout le catalogue — détecte les outliers par marque.";
+      ? "Une catégorie précise, toutes les nouvelles annonces."
+      : "Tout le catalogue — les outliers ressortent par marque.";
 }
 
 function fillConfig(c) {
@@ -60,10 +60,15 @@ function fillConfig(c) {
   }
   $("#search").value = c.search_text || "";
   $("#price-from").value = c.price_from ?? 0;
-  $("#price-to").value = c.price_to ?? 0;
+  $("#price-to").value = c.price_to ?? 60;
   $("#min-profit").value = c.min_profit ?? 8;
   $("#poll").value = c.poll_seconds ?? 5;
+  $("#pages").value = c.pages ?? 1;
+  $("#rpm").value = c.rpm ?? 20;
+  $("#resale").value = c.resale_factor ?? 0.85;
   $("#webhook").value = c.discord_webhook || "";
+  $("#scan-old").checked = !!c.scan_old;
+  $("#autostart").checked = c.autostart !== false;
 }
 
 function gatherConfig() {
@@ -71,18 +76,22 @@ function gatherConfig() {
   const custom = $("#custom-cat").value.trim();
   return {
     mode,
-    catalog_id:
-      mode === "targeted" ? (sel.value === "custom" ? custom : sel.value) : "",
+    catalog_id: mode === "targeted" ? (sel.value === "custom" ? custom : sel.value) : "",
     search_text: $("#search").value.trim(),
     price_from: Number($("#price-from").value) || 0,
-    price_to: Number($("#price-to").value) || 40,
-    min_profit: Number($("#min-profit").value) || 8,
+    price_to: Number($("#price-to").value) || 60,
+    min_profit: Number($("#min-profit").value) || 0,
     poll_seconds: Number($("#poll").value) || 5,
+    pages: Number($("#pages").value) || 1,
+    rpm: Number($("#rpm").value) || 20,
+    resale_factor: Number($("#resale").value) || 0.85,
     discord_webhook: $("#webhook").value.trim(),
+    scan_old: $("#scan-old").checked,
+    autostart: $("#autostart").checked,
   };
 }
 
-/* ---------- state rendering ---------- */
+/* ---------- state ---------- */
 function renderState() {
   const running = !!state.running;
   const cd = state.cooldown || 0;
@@ -100,189 +109,239 @@ function renderState() {
   btn.classList.toggle("stop", running);
 
   const s = state.stats || {};
-  $("#stat-scanned").textContent = s.scanned ?? 0;
-  $("#stat-deals").textContent = s.deals ?? 0;
+  $("#stat-scanned").textContent = fmtNum.format(s.scanned ?? 0);
+  $("#stat-new").textContent = fmtNum.format(s.new_min ?? 0);
+  $("#stat-deals").textContent = fmtNum.format(s.deals ?? 0);
   $("#stat-best").textContent = fmtEUR.format(s.best ?? 0);
+  $("#stat-cycle").textContent =
+    state.last_cycle_ms != null
+      ? `${state.last_cycle_ms} ms · ${state.cycle_pages || 0}p`
+      : "—";
 
   const err = state.last_error || "";
   const errEl = $("#last-error");
   errEl.classList.toggle("hidden", !err);
   errEl.textContent = err ? `dernière erreur : ${err}` : "";
 
-  renderUptime();
   renderOldStatus();
-}
-
-function renderUptime() {
-  const el = $("#stat-uptime");
-  if (!state.running || !state.started_at) {
-    el.textContent = "—";
-    return;
-  }
-  const secs = Math.max(0, Math.floor(Date.now() / 1000 - state.started_at));
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  const s = secs % 60;
-  el.textContent =
-    h > 0
-      ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
-      : `${m}:${String(s).padStart(2, "0")}`;
-}
-
-/* ---------- deals ---------- */
-function emptyHTML() {
-  return `
-    <div class="empty">
-      <div class="empty-mark">◉</div>
-      <p>Le rail est vide.</p>
-      <span>Lance la chasse — les pépites arrivent ici.</span>
-    </div>`;
-}
-
-function ageLabel(h) {
-  if (!h) return "≥ 24 h";
-  if (h < 48) return `≈ ${Math.round(h)} h`;
-  return `≈ ${Math.round(h / 24)} j`;
-}
-
-function dealHTML(d, old = false) {
-  const meta = [d.brand, d.size, d.status].filter(Boolean);
-  const tags =
-    `<span class="tag ${d.mode}">${d.mode === "global" ? "GLOBAL" : "CIBLÉ"}</span>` +
-    (old ? `<span class="tag age">${ageLabel(d.age_h)}</span>` : "");
-  return `
-    <article class="deal${old ? " old" : ""}" data-seq="${d.seq}">
-      <a class="thumb" href="${esc(d.url)}" target="_blank" rel="noopener">
-        ${d.photo ? `<img src="${esc(d.photo)}" alt="" loading="lazy">` : ""}
-      </a>
-      <div class="deal-main">
-        <div class="deal-title-row">
-          <a class="deal-title" href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.title)}</a>
-          ${tags}
-        </div>
-        <div class="deal-meta">
-          ${meta.map((m) => `<span>${esc(m)}</span>`).join("")}
-        </div>
-        <div class="deal-prices">
-          <span class="buy">${fmtEUR.format(d.price)}</span>
-          <span class="median">médiane ${fmtEUR.format(d.comp)}</span>
-        </div>
-      </div>
-      <div class="deal-profit">
-        <span class="profit-value">+${fmtEUR.format(d.profit)}</span>
-        <span class="profit-label">profit est.</span>
-      </div>
-    </article>`;
-}
-
-function renderDeals() {
-  const list = filter === "all" ? deals : deals.filter((d) => d.mode === filter);
-  const el = $("#deals");
-  el.innerHTML = list.length ? list.map((d) => dealHTML(d)).join("") : emptyHTML();
-}
-
-/* ---------- occasions >= 24 h ---------- */
-function oldEmptyHTML() {
-  const o = state.old || {};
-  let line = "Le scanner remonte les annonces de plus de 24 h en arrière-plan.";
-  if (!state.running) line = "Lance la chasse pour activer le scan des annonces anciennes.";
-  else if (o.status === "sitemap") line = "Chargement du sitemap Vinted…";
-  else if (o.status === "scan" && o.total)
-    line = `Analyse ${o.scanned || 0} / ${o.total} annonces anciennes…`;
-  else if (o.status === "erreur") line = "Scan en erreur — nouvelle tentative automatique.";
-  else if (o.status === "veille") line = "Passe terminée — les meilleures occasions restent affichées.";
-  return `
-    <div class="empty old-empty">
-      <div class="empty-mark">◷</div>
-      <p>Aucune occasion ≥ 24 h pour l'instant.</p>
-      <span>${esc(line)}</span>
-    </div>`;
-}
-
-function renderOld() {
-  const el = $("#old-deals");
-  if (!oldDeals.length) {
-    el.innerHTML = oldEmptyHTML();
-    return;
-  }
-  const list = [...oldDeals].sort((a, b) => b.profit - a.profit).slice(0, 10);
-  el.innerHTML = list.map((d) => dealHTML(d, true)).join("");
-  if (oldFlash) {
-    const node = el.querySelector(`[data-seq="${oldFlash}"]`);
-    if (node) node.classList.add("fresh");
-  }
 }
 
 function renderOldStatus() {
   const o = state.old || {};
+  const on = state.config?.scan_old;
   const badge = $("#old-status");
   const bar = $("#old-bar");
-  if (!badge || !bar) return;
-  let text = "en attente";
+  const section = $("#old-section");
+  section.classList.toggle("hidden", !on && tab !== "old");
+  if (!badge) return;
+  let text = on ? "en attente" : "désactivé";
   let cls = "";
-  if (!state.running) text = "à l'arrêt";
-  else if (o.status === "sitemap") { text = "sitemap…"; cls = "scan"; }
-  else if (o.status === "scan") { text = `scan ${o.scanned || 0}/${o.total || 0}`; cls = "scan"; }
-  else if (o.status === "veille") { text = "veille"; cls = "ok"; }
-  else if (o.status === "erreur") { text = "erreur scan"; cls = "err"; }
+  if (on) {
+    if (!state.running) text = "à l'arrêt";
+    else if (o.status === "sitemap") { text = "sitemap…"; cls = "scan"; }
+    else if (o.status === "scan") { text = `scan ${o.scanned || 0}/${o.total || 0}`; cls = "scan"; }
+    else if (o.status === "veille") { text = "veille"; cls = "ok"; }
+    else if (o.status === "erreur") { text = "erreur scan"; cls = "err"; }
+  }
   badge.textContent = text;
   badge.className = "old-status" + (cls ? " " + cls : "");
   let pct = 0;
   if (o.status === "veille") pct = 100;
   else if (o.total) pct = Math.min(100, Math.round(((o.scanned || 0) * 100) / o.total));
   bar.style.width = pct + "%";
-  if (!oldDeals.length) renderOld();
 }
 
-/* flux lissé : l'historique se déroule à 1 item/s, les deals live passent devant */
-const liveQ = [];
-const histQ = [];
-const known = new Set();
+/* ---------- rendering ---------- */
+function ageLabel(sec) {
+  if (sec == null) return "";
+  if (sec < 60) return `${Math.max(0, Math.round(sec))} s`;
+  if (sec < 3600) return `${Math.round(sec / 60)} min`;
+  if (sec < 86400) return `${Math.round(sec / 3600)} h`;
+  return `${Math.round(sec / 86400)} j`;
+}
 
-function enqueueLive(d) {
-  if (known.has(d.seq)) return;
-  known.add(d.seq);
+function timeLeft(ts) {
+  if (!ts) return "";
+  const sec = Math.max(0, Date.now() / 1000 - ts);
+  return `il y a ${ageLabel(sec)}`;
+}
+
+function dealRowHTML(d, opts = {}) {
+  const ageSec = opts.age ?? (Date.now() / 1000 - (d.ts || Date.now() / 1000));
+  const meta = [d.brand, d.size, d.status].filter(Boolean);
+  const final = opts.final ?? !!d.scored;
+  const priced = d.comp != null;
+  const profit = d.profit;
+  const dealClass =
+    final && profit != null && profit >= (state.config?.min_profit ?? 8) ? " is-deal" : "";
+  let profitHTML = ageSec > 150
+    ? `<span class="profit-value pending">—</span>
+       <span class="profit-label">pas de comp</span>`
+    : `<span class="profit-value pending">…</span>
+       <span class="profit-label">estimation</span>`;
+  if (priced) {
+    const cls = final ? (profit < 0 ? " neg" : "") : " estimate";
+    const mark = final ? "" : "≈ ";
+    profitHTML = `<span class="profit-value${cls}">${mark}${profit >= 0 ? "+" : ""}${fmtEUR.format(profit)}</span>
+       <span class="profit-label">${final ? "profit est." : "estimation"}</span>`;
+  }
+  const tag = opts.tag
+    ? `<span class="tag ${opts.tagClass || "live"}">${opts.tag}</span>`
+    : `<span class="tag live">NOUVEAU</span>`;
+  return `
+    <article class="deal${dealClass}${opts.old ? " old" : ""}" data-seq="${d.seq}">
+      <a class="thumb" href="${esc(d.url)}" target="_blank" rel="noopener">
+        ${d.photo ? `<img src="${esc(d.photo)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<span class="thumb-empty">V</span>`}
+      </a>
+      <div class="deal-main">
+        <div class="deal-title-row">
+          <a class="deal-title" href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.title)}</a>
+          ${opts.old ? `<span class="tag age">${d.age_h ? Math.round(d.age_h) + " h" : "24 h +"}</span>` : tag}
+        </div>
+        <div class="deal-meta">
+          ${meta.map((m) => `<span>${esc(m)}</span>`).join("") || `<span>sans marque</span>`}
+        </div>
+        <div class="deal-prices">
+          <span class="buy">${fmtEUR.format(d.price)}</span>
+          ${priced ? `<span class="median">valeur ${fmtEUR.format(d.comp)}</span>` : `<span class="median">${ageSec > 150 ? "valeur indisponible" : "valeur en cours…"}</span>`}
+          <span class="seen">${opts.old ? "" : timeLeft(d.ts)}</span>
+        </div>
+      </div>
+      <div class="deal-profit">${profitHTML}</div>
+    </article>`;
+}
+
+function emptyHTML() {
+  const lines = {
+    new: ["Le rail est vide.", "Lance la chasse — chaque nouvelle annonce tombe ici."],
+    deals: ["Aucun deal sous le seuil.", "Baisse le profit min ou élargis la fourchette de prix."],
+    old: ["Aucune occasion ≥ 24 h.", "Active le scan ancien dans les réglages pour remplir ce rail."],
+  };
+  const [head, sub] = lines[tab] || lines.new;
+  return `<div class="empty"><div class="empty-mark">◉</div><p>${head}</p><span>${sub}</span></div>`;
+}
+
+function currentList() {
+  let list;
+  if (tab === "deals") list = deals;
+  else if (tab === "old") list = oldDeals;
+  else list = listings;
+  if (filterText) {
+    const q = filterText.toLowerCase();
+    list = list.filter((d) =>
+      `${d.title} ${d.brand} ${d.size}`.toLowerCase().includes(q)
+    );
+  }
+  return list;
+}
+
+function renderFeed() {
+  const el = $("#deals");
+  if (tab === "old") {
+    el.innerHTML = "";
+    return;
+  }
+  const list = currentList();
+  $("#feed-count").textContent = fmtNum.format(list.length);
+  const opts = tab === "deals" ? { final: true, tag: "DEAL", tagClass: "live" } : {};
+  el.innerHTML = list.length
+    ? list.slice(0, 250).map((d) => dealRowHTML(d, opts)).join("")
+    : emptyHTML();
+}
+
+function renderOld() {
+  const el = $("#old-deals");
+  if (!oldDeals.length) {
+    el.innerHTML = `<div class="empty old-empty"><div class="empty-mark">◷</div><p>Rien en rayon.</p><span>${state.config?.scan_old ? "Le scanner tourne en arrière-plan." : "Scan désactivé."}</span></div>`;
+    return;
+  }
+  const list = [...oldDeals].sort((a, b) => b.profit - a.profit).slice(0, 20);
+  el.innerHTML = list.map((d) => dealRowHTML(d, { old: true, final: true, age: (d.age_h || 0) * 3600 })).join("");
+}
+
+/* ---------- ticker ---------- */
+function pushTicker(d) {
+  tickerItems.push(d);
+  if (tickerItems.length > 8) tickerItems = tickerItems.slice(-8);
+  $("#ticker-track").innerHTML = tickerItems
+    .map((x) => `<span class="tick"><b>${esc(x.brand || "—")}</b> ${esc(x.title)} <i>${fmtEUR.format(x.price)}</i></span>`)
+    .join("");
+}
+
+/* ---------- events ---------- */
+function enqueueListing(d) {
+  if (listings.some((x) => x.seq === d.seq)) return;
+  listings.unshift(d);
+  if (listings.length > 400) listings.length = 400;
+  lastSeq = Math.max(lastSeq, d.seq);
+  if (d.deal) {
+    deals.unshift(d);
+    if (deals.length > 200) deals.length = 200;
+  }
+  pushTicker(d);
+  if (tab === "new") renderFeed();
+  if (d.deal) toast(d);
+}
+
+function enqueueDeal(d) {
+  if (deals.some((x) => x.seq === d.seq)) return;
   if (d.section === "old") {
     oldDeals.push(d);
     oldDeals.sort((a, b) => b.profit - a.profit);
     if (oldDeals.length > 40) oldDeals.length = 40;
-    oldFlash = d.seq;
     renderOld();
     return;
   }
-  liveQ.push(d);
+  deals.unshift(d);
+  if (deals.length > 200) deals.length = 200;
+  lastDealSeq = Math.max(lastDealSeq, d.seq);
+  const li = listings.find((x) => x.id === d.id);
+  if (li) { li.deal = true; li.comp = d.comp; li.profit = d.profit; }
+  if (tab === "deals") renderFeed();
+  toast(d);
 }
 
-function enqueueHistory(list) {
-  for (const d of list) {
-    if (known.has(d.seq)) continue;
-    known.add(d.seq);
-    if (d.section === "old") {
-      oldDeals.push(d);
-    } else {
-      histQ.push(d);
+/* rafraîchit les scores calculés en arrière-plan (SSE ne rejoue pas les mises à jour) */
+let syncing = false;
+async function syncScores() {
+  if (!state.running || syncing) return;
+  syncing = true;
+  try {
+    const [ls, ds] = await Promise.all([
+      api("/api/listings?limit=300"),
+      api("/api/deals?section=live&limit=200"),
+    ]);
+    let changed = false;
+    const byId = new Map(listings.map((d) => [d.id, d]));
+    for (const inc of ls) {
+      const cur = byId.get(inc.id);
+      if (!cur) continue;
+      if (cur.scored !== inc.scored || cur.comp !== inc.comp || cur.profit !== inc.profit) {
+        Object.assign(cur, inc);
+        changed = true;
+      }
     }
+    const known = new Set(listings.map((d) => d.id));
+    const missing = ls.filter((d) => !known.has(d.id));
+    if (missing.length) {
+      listings = [...missing, ...listings].slice(0, 400);
+      changed = true;
+    }
+    const knownDeals = new Set(deals.map((d) => d.seq));
+    const newDeals = ds.filter((d) => !knownDeals.has(d.seq));
+    if (newDeals.length) {
+      deals = [...newDeals, ...deals].sort((a, b) => b.seq - a.seq).slice(0, 200);
+      for (const d of newDeals) {
+        const li = listings.find((x) => x.id === d.id);
+        if (li) { li.deal = true; li.comp = d.comp; li.profit = d.profit; }
+      }
+      changed = true;
+    }
+    if (changed && tab !== "old") renderFeed();
+  } catch {}
+  finally {
+    syncing = false;
   }
-  oldDeals.sort((a, b) => b.profit - a.profit);
-  if (oldDeals.length > 40) oldDeals.length = 40;
-}
-
-function reveal(d, live) {
-  if (live) deals.unshift(d);
-  else deals.push(d);
-  if (deals.length > 200) deals.pop();
-  if (filter === "all" || filter === d.mode) {
-    const el = $("#deals");
-    const empty = el.querySelector(".empty");
-    if (empty) empty.remove();
-    el.insertAdjacentHTML(live ? "afterbegin" : "beforeend", dealHTML(d));
-  }
-  if (live) toast(d);
-}
-
-function revealNext() {
-  if (liveQ.length) reveal(liveQ.shift(), true);
-  else if (histQ.length) reveal(histQ.shift(), false);
 }
 
 function toast(d) {
@@ -292,13 +351,16 @@ function toast(d) {
   a.target = "_blank";
   a.rel = "noopener";
   a.innerHTML = `
-    <span class="toast-title">${esc(d.title)}</span>
+    <div>
+      <span class="toast-kicker">DEAL · ${esc(d.brand || "sans marque")}</span>
+      <span class="toast-title">${esc(d.title)}</span>
+    </div>
     <span class="toast-profit">+${fmtEUR.format(d.profit)}</span>`;
   $("#toasts").appendChild(a);
   setTimeout(() => {
     a.classList.add("out");
     setTimeout(() => a.remove(), 320);
-  }, 4200);
+  }, 5200);
 }
 
 /* ---------- actions ---------- */
@@ -306,10 +368,7 @@ async function startHunt() {
   const btn = $("#toggle");
   btn.disabled = true;
   try {
-    state = await api("/api/start", {
-      method: "POST",
-      body: JSON.stringify(gatherConfig()),
-    });
+    state = await api("/api/start", { method: "POST", body: JSON.stringify(gatherConfig()) });
     fillConfig(state.config);
     renderState();
   } catch (e) {
@@ -332,7 +391,30 @@ async function stopHunt() {
   }
 }
 
-/* ---------- events ---------- */
+async function runDiag() {
+  const out = $("#diag-out");
+  out.classList.remove("hidden");
+  out.textContent = "test de connexion…";
+  try {
+    const d = await api("/api/diag");
+    out.textContent = JSON.stringify(d, null, 2);
+  } catch (e) {
+    out.textContent = `erreur : ${e.message}`;
+  }
+}
+
+async function setTab(next) {
+  tab = next;
+  document.querySelectorAll("#tabs button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.tab === next)
+  );
+  $("#old-section").classList.toggle("hidden", next !== "old");
+  $("#deals").classList.toggle("hidden", next === "old");
+  if (next === "old") renderOld();
+  else renderFeed();
+}
+
+/* ---------- wire ---------- */
 function wire() {
   $("#mode").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-mode]");
@@ -344,39 +426,45 @@ function wire() {
   });
 
   $("#tabs").addEventListener("click", (e) => {
-    const b = e.target.closest("button[data-filter]");
-    if (!b) return;
-    filter = b.dataset.filter;
-    document.querySelectorAll("#tabs button").forEach((x) =>
-      x.classList.toggle("active", x === b)
-    );
-    renderDeals();
+    const b = e.target.closest("button[data-tab]");
+    if (b) setTab(b.dataset.tab);
   });
 
-  $("#toggle").addEventListener("click", () =>
-    state.running ? stopHunt() : startHunt()
-  );
+  $("#filter").addEventListener("input", (e) => {
+    filterText = e.target.value.trim();
+    renderFeed();
+  });
 
-  $("#apply").addEventListener("click", () => {
-    if (state.running) startHunt();
-    else $("#apply-hint").textContent = "Réglages enregistrés. Lance la chasse.";
+  $("#toggle").addEventListener("click", () => (state.running ? stopHunt() : startHunt()));
+  $("#diag").addEventListener("click", runDiag);
+
+  $("#apply").addEventListener("click", async () => {
+    if (state.running) {
+      await startHunt();
+      $("#apply-hint").textContent = "Réglages appliqués, chasse relancée.";
+    } else {
+      try {
+        await api("/api/start", { method: "POST", body: JSON.stringify(gatherConfig()) });
+        await api("/api/stop", { method: "POST" });
+        $("#apply-hint").textContent = "Réglages enregistrés. Lance la chasse.";
+      } catch (e) {
+        $("#apply-hint").textContent = "Erreur d'enregistrement.";
+      }
+    }
   });
 
   const es = new EventSource("/api/stream");
-
-  es.addEventListener("deal", (e) => {
-    const d = JSON.parse(e.data);
-    lastSeq = Math.max(lastSeq, d.seq);
-    enqueueLive(d);
-  });
-
+  es.addEventListener("listing", (e) => enqueueListing(JSON.parse(e.data)));
+  es.addEventListener("deal", (e) => enqueueDeal(JSON.parse(e.data)));
   es.addEventListener("state", (e) => {
     state = JSON.parse(e.data);
     renderState();
   });
 
-  setInterval(renderUptime, 1000);
-  setInterval(revealNext, REVEAL_MS);
+  setInterval(() => {
+    if (state.running) renderState();
+  }, 1000);
+  setInterval(syncScores, 12000);
 }
 
 /* ---------- boot ---------- */
@@ -385,24 +473,26 @@ function wire() {
   await loadCategories();
   setMode("targeted");
   try {
-    const [s, ds, olds] = await Promise.all([
+    const [s, ls, ds, olds] = await Promise.all([
       api("/api/state"),
-      api("/api/deals?section=live&limit=30"),
+      api("/api/listings?limit=300"),
+      api("/api/deals?section=live&limit=200"),
       api("/api/deals?section=old&limit=40"),
     ]);
     state = s;
     fillConfig(s.config);
-    enqueueHistory(olds);
-    enqueueHistory(ds);   // du plus récent au plus ancien, révélés un par un
-    const all = [...ds, ...olds];
-    if (all.length) lastSeq = Math.max(...all.map((d) => d.seq));
+    listings = ls;
+    deals = ds;
+    oldDeals = olds;
+    if (ls.length) lastSeq = Math.max(...ls.map((d) => d.seq));
+    if (ds.length) lastDealSeq = Math.max(...ds.map((d) => d.seq));
+    const tick = [...ls].reverse().slice(0, 8);
+    tick.forEach(pushTicker);
     renderState();
-    renderDeals();
+    renderFeed();
     renderOld();
-    revealNext();         // le premier tout de suite, le reste à 1/s
   } catch (e) {
     console.error(e);
-    renderDeals();
-    renderOld();
+    renderFeed();
   }
 })();
