@@ -16,7 +16,20 @@ let mode = "targeted";
 let filterText = "";
 let lastSeq = 0;
 let lastDealSeq = 0;
-let tickerItems = [];
+
+/* ---------- mur continu : 10 cartes, 1 nouvelle / seconde ---------- */
+const WALL_SIZE = 10;
+let wallSlots = new Array(WALL_SIZE).fill(null);
+let wallQueue = [];
+let wallCursor = 0;
+let wallSlotCursor = 0;
+
+const BOGUS = new Set([
+  "", "autre", "autres", "noir", "blanc", "beige", "gris", "bleu", "rouge",
+  "vert", "rose", "jaune", "marron", "multicolore", "sans marque",
+  "non renseignee", "non renseigné", "inconnue", "inconnu", "vintage",
+  "y2k", "uniqlo", "divers",
+]);
 
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
@@ -132,7 +145,7 @@ function renderOldStatus() {
   const badge = $("#old-status");
   const bar = $("#old-bar");
   const section = $("#old-section");
-  section.classList.toggle("hidden", !on && tab !== "old");
+  section.classList.toggle("hidden", tab !== "old");
   if (!badge) return;
   let text = on ? "en attente" : "désactivé";
   let cls = "";
@@ -151,7 +164,7 @@ function renderOldStatus() {
   bar.style.width = pct + "%";
 }
 
-/* ---------- rendering ---------- */
+/* ---------- utilitaires ---------- */
 function ageLabel(sec) {
   if (sec == null) return "";
   if (sec < 60) return `${Math.max(0, Math.round(sec))} s`;
@@ -166,28 +179,60 @@ function timeLeft(ts) {
   return `il y a ${ageLabel(sec)}`;
 }
 
+function isInteresting(d) {
+  if (d.interesting != null) return !!d.interesting;
+  const brand = String(d.brand || "").trim().toLowerCase();
+  return !!brand && !BOGUS.has(brand) && !!d.ptype && Number(d.price) >= 3;
+}
+
+function matchesFilter(d) {
+  if (!filterText) return true;
+  return `${d.title} ${d.brand} ${d.size} ${d.ptype || ""}`
+    .toLowerCase()
+    .includes(filterText.toLowerCase());
+}
+
+function valueLabel(d) {
+  const n = Number(d.comp_n || 0);
+  if (d.comp == null) {
+    const age = Date.now() / 1000 - (d.ts || Date.now() / 1000);
+    return age > 150 ? "valeur n/d" : "analyse…";
+  }
+  if (n >= 5) return `${fmtEUR.format(d.comp)} · ${n} ann.`;
+  return `≈ ${fmtEUR.format(d.comp)} · ${n} ann.`;
+}
+
+function profitParts(d, forceFinal = false) {
+  const final = forceFinal || (!!d.scored && Number(d.comp_n || 0) >= 5 && d.profit != null);
+  if (!final) {
+    if (d.profit != null && Number(d.comp_n || 0) > 0) {
+      return {
+        text: `≈ ${d.profit >= 0 ? "+" : ""}${fmtEUR.format(d.profit)}`,
+        cls: "estimate",
+        label: "estimation",
+      };
+    }
+    return { text: "—", cls: "pending", label: "en attente" };
+  }
+  const cls = d.profit < 0 ? "neg" : (d.deal ? "good" : "");
+  return {
+    text: `${d.profit >= 0 ? "+" : ""}${fmtEUR.format(d.profit)}`,
+    cls,
+    label: d.deal ? "bon deal" : "profit est.",
+  };
+}
+
 function dealRowHTML(d, opts = {}) {
   const ageSec = opts.age ?? (Date.now() / 1000 - (d.ts || Date.now() / 1000));
-  const meta = [d.brand, d.size, d.status].filter(Boolean);
+  const meta = [d.brand, d.ptype, d.size, d.status].filter(Boolean);
   const final = opts.final ?? !!d.scored;
-  const priced = d.comp != null;
-  const profit = d.profit;
-  const dealClass =
-    final && profit != null && profit >= (state.config?.min_profit ?? 8) ? " is-deal" : "";
-  let profitHTML = ageSec > 150
-    ? `<span class="profit-value pending">—</span>
-       <span class="profit-label">pas de comp</span>`
-    : `<span class="profit-value pending">…</span>
-       <span class="profit-label">estimation</span>`;
-  if (priced) {
-    const cls = final ? (profit < 0 ? " neg" : "") : " estimate";
-    const mark = final ? "" : "≈ ";
-    profitHTML = `<span class="profit-value${cls}">${mark}${profit >= 0 ? "+" : ""}${fmtEUR.format(profit)}</span>
-       <span class="profit-label">${final ? "profit est." : "estimation"}</span>`;
-  }
-  const tag = opts.tag
-    ? `<span class="tag ${opts.tagClass || "live"}">${opts.tag}</span>`
-    : `<span class="tag live">NOUVEAU</span>`;
+  const dealClass = (d.deal || (final && d.profit >= (state.config?.min_profit ?? 8))) ? " is-deal" : "";
+  const p = profitParts(d, !!opts.final || !!d.deal);
+  const tag = opts.old
+    ? `<span class="tag age">${d.age_h ? Math.round(d.age_h) + " h" : "24 h +"}</span>`
+    : opts.tag
+      ? `<span class="tag ${opts.tagClass || "live"}">${opts.tag}</span>`
+      : `<span class="tag live">NOUVEAU</span>`;
   return `
     <article class="deal${dealClass}${opts.old ? " old" : ""}" data-seq="${d.seq}">
       <a class="thumb" href="${esc(d.url)}" target="_blank" rel="noopener">
@@ -196,56 +241,202 @@ function dealRowHTML(d, opts = {}) {
       <div class="deal-main">
         <div class="deal-title-row">
           <a class="deal-title" href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.title)}</a>
-          ${opts.old ? `<span class="tag age">${d.age_h ? Math.round(d.age_h) + " h" : "24 h +"}</span>` : tag}
+          ${tag}
         </div>
         <div class="deal-meta">
           ${meta.map((m) => `<span>${esc(m)}</span>`).join("") || `<span>sans marque</span>`}
         </div>
         <div class="deal-prices">
           <span class="buy">${fmtEUR.format(d.price)}</span>
-          ${priced ? `<span class="median">valeur ${fmtEUR.format(d.comp)}</span>` : `<span class="median">${ageSec > 150 ? "valeur indisponible" : "valeur en cours…"}</span>`}
+          <span class="median">${valueLabel(d)}</span>
           <span class="seen">${opts.old ? "" : timeLeft(d.ts)}</span>
         </div>
       </div>
-      <div class="deal-profit">${profitHTML}</div>
+      <div class="deal-profit">
+        <span class="profit-value ${p.cls}">${p.text}</span>
+        <span class="profit-label">${p.label}</span>
+      </div>
     </article>`;
 }
 
 function emptyHTML() {
   const lines = {
-    new: ["Le rail est vide.", "Lance la chasse — chaque nouvelle annonce tombe ici."],
-    deals: ["Aucun deal sous le seuil.", "Baisse le profit min ou élargis la fourchette de prix."],
+    new: ["Le mur est vide.", "Lance la chasse — 10 annonces arrivent ici, puis une nouvelle par seconde."],
+    deals: ["Aucun bon deal pour l'instant.", "Il faut 5 annonces similaires et une marge réelle après frais."],
     old: ["Aucune occasion ≥ 24 h.", "Active le scan ancien dans les réglages pour remplir ce rail."],
   };
   const [head, sub] = lines[tab] || lines.new;
   return `<div class="empty"><div class="empty-mark">◉</div><p>${head}</p><span>${sub}</span></div>`;
 }
 
+/* ---------- mur ---------- */
+function wallSort(a, b) {
+  const score = (d) => {
+    let s = 0;
+    if (d.deal) s += 100;
+    if (d.profit != null && d.profit > 0) s += 40 + Math.min(30, d.profit);
+    else if (!d.scored) s += 20;
+    else if (d.profit != null && d.profit < 0) s -= 40;
+    if (isInteresting(d)) s += 5;
+    return s;
+  };
+  const diff = score(b) - score(a);
+  if (diff) return diff;
+  return b.seq - a.seq;
+}
+
+function wallFiltered() {
+  const all = listings.filter(matchesFilter);
+  const fresh = all.filter((d) => d.deal || !d.scored);
+  if (fresh.length >= WALL_SIZE) return fresh.sort(wallSort);
+  const winners = all.filter(
+    (d) => d.deal || !d.scored || (d.profit != null && d.profit > 0 && Number(d.comp_n || 0) >= 5)
+  );
+  if (winners.length >= WALL_SIZE) return winners.sort(wallSort);
+  // pour que le mur ne s'arrête jamais, on recycle le reste du flux
+  return all.sort(wallSort);
+}
+
+function wallCardHTML(d, animate) {
+  const deal = !!d.deal;
+  const p = profitParts(d);
+  const age = Math.max(0, Date.now() / 1000 - (d.ts || Date.now() / 1000));
+  const badge = deal ? "BON DEAL" : (age < 900 ? "NOUVEAU" : "EN LIGNE");
+  return `
+    <article class="wall-card${deal ? " is-deal" : ""}${animate ? " enter" : ""}" data-seq="${d.seq}">
+      <a class="wall-photo" href="${esc(d.url)}" target="_blank" rel="noopener">
+        ${d.photo ? `<img src="${esc(d.photo)}" alt="" loading="eager" referrerpolicy="no-referrer">` : `<span class="thumb-empty">V</span>`}
+        <span class="wall-badge${deal ? " is-hot" : ""}">${badge}</span>
+        <span class="wall-age">${ageLabel(age)}</span>
+      </a>
+      <div class="wall-body">
+        <div class="wall-brand-row">
+          <span class="wall-brand">${esc(d.brand || "sans marque")}</span>
+          ${d.size ? `<span class="wall-size">${esc(d.size)}</span>` : ""}
+        </div>
+        <a class="wall-title" href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.title)}</a>
+        <div class="wall-price-row">
+          <span class="wall-price">${fmtEUR.format(d.price)}</span>
+          <span class="wall-profit ${p.cls}">${p.text}</span>
+        </div>
+        <div class="wall-value">${valueLabel(d)}</div>
+      </div>
+    </article>`;
+}
+
+function updateWallMeta() {
+  const n = wallSlots.filter(Boolean).length;
+  const wait = wallQueue.length ? ` · ${wallQueue.length} en attente` : "";
+  $("#wall-meta").textContent = `${n} à l'écran · 1 / s${wait}`;
+}
+
+function renderWallSlot(i, animate) {
+  const slot = document.querySelector(`.wall-slot[data-slot="${i}"]`);
+  if (!slot) return;
+  const d = wallSlots[i];
+  if (!d) {
+    slot.innerHTML = `<div class="wall-placeholder"><span>…</span></div>`;
+    return;
+  }
+  slot.innerHTML = wallCardHTML(d, animate);
+}
+
+function renderWall(reset = false) {
+  const el = $("#deals");
+  el.className = "deals wall";
+  el.classList.remove("hidden");
+  if (reset || !wallSlots.some(Boolean)) {
+    const ranked = wallFiltered();
+    wallSlots = ranked.slice(0, WALL_SIZE);
+    while (wallSlots.length < WALL_SIZE) wallSlots.push(null);
+    wallQueue = [];
+    wallCursor = 0;
+    wallSlotCursor = 0;
+  }
+  if (!wallSlots.some(Boolean)) {
+    el.innerHTML = emptyHTML();
+    $("#feed-count").textContent = "0";
+    updateWallMeta();
+    return;
+  }
+  el.innerHTML = Array.from(
+    { length: WALL_SIZE },
+    (_, i) => `<div class="wall-slot" data-slot="${i}"></div>`
+  ).join("");
+  wallSlots.forEach((d, i) => renderWallSlot(i, false));
+  $("#feed-count").textContent = fmtNum.format(wallFiltered().length);
+  updateWallMeta();
+}
+
+function pickWallCandidate(visible) {
+  while (wallQueue.length) {
+    const cand = wallQueue.shift();
+    if (cand && !visible.has(cand.id) && matchesFilter(cand)) {
+      return cand;
+    }
+  }
+  const ranked = wallFiltered();
+  if (!ranked.length) return null;
+  for (let attempt = 0; attempt < ranked.length; attempt++) {
+    const cand = ranked[wallCursor % ranked.length];
+    wallCursor++;
+    if (!visible.has(cand.id)) return cand;
+  }
+  // moins de 10 annonces : on recycle pour que le flux ne s'arrête jamais
+  return ranked[wallCursor++ % ranked.length];
+}
+
+function nextRotatingSlot() {
+  for (let i = 0; i < WALL_SIZE; i++) {
+    const idx = (wallSlotCursor + i) % WALL_SIZE;
+    const d = wallSlots[idx];
+    if (!d || !d.deal) {
+      wallSlotCursor = (idx + 1) % WALL_SIZE;
+      return idx;
+    }
+  }
+  const idx = wallSlotCursor % WALL_SIZE;
+  wallSlotCursor = (idx + 1) % WALL_SIZE;
+  return idx;
+}
+
+function tickWall() {
+  if (tab !== "new" || document.hidden || !listings.length) return;
+  const visible = new Set(wallSlots.filter(Boolean).map((d) => d.id));
+  const next = pickWallCandidate(visible);
+  if (!next) return;
+  const slot = nextRotatingSlot();
+  wallSlots[slot] = next;
+  renderWallSlot(slot, true);
+  updateWallMeta();
+}
+
+/* ---------- listes deals / vieilles annonces ---------- */
 function currentList() {
   let list;
-  if (tab === "deals") list = deals;
+  if (tab === "deals") list = [...deals].sort((a, b) => b.profit - a.profit);
   else if (tab === "old") list = oldDeals;
   else list = listings;
-  if (filterText) {
-    const q = filterText.toLowerCase();
-    list = list.filter((d) =>
-      `${d.title} ${d.brand} ${d.size}`.toLowerCase().includes(q)
-    );
-  }
-  return list;
+  return list.filter(matchesFilter);
 }
 
 function renderFeed() {
+  if (tab === "new") {
+    renderWall(false);
+    return;
+  }
   const el = $("#deals");
+  el.className = "deals";
   if (tab === "old") {
     el.innerHTML = "";
     return;
   }
   const list = currentList();
   $("#feed-count").textContent = fmtNum.format(list.length);
-  const opts = tab === "deals" ? { final: true, tag: "DEAL", tagClass: "live" } : {};
   el.innerHTML = list.length
-    ? list.slice(0, 250).map((d) => dealRowHTML(d, opts)).join("")
+    ? list.slice(0, 250).map((d) =>
+        dealRowHTML(d, { final: true, tag: "DEAL", tagClass: "live" })
+      ).join("")
     : emptyHTML();
 }
 
@@ -256,31 +447,39 @@ function renderOld() {
     return;
   }
   const list = [...oldDeals].sort((a, b) => b.profit - a.profit).slice(0, 20);
-  el.innerHTML = list.map((d) => dealRowHTML(d, { old: true, final: true, age: (d.age_h || 0) * 3600 })).join("");
-}
-
-/* ---------- ticker ---------- */
-function pushTicker(d) {
-  tickerItems.push(d);
-  if (tickerItems.length > 8) tickerItems = tickerItems.slice(-8);
-  $("#ticker-track").innerHTML = tickerItems
-    .map((x) => `<span class="tick"><b>${esc(x.brand || "—")}</b> ${esc(x.title)} <i>${fmtEUR.format(x.price)}</i></span>`)
+  el.innerHTML = list
+    .map((d) => dealRowHTML(d, { old: true, final: true, age: (d.age_h || 0) * 3600 }))
     .join("");
 }
 
-/* ---------- events ---------- */
+/* ---------- événements ---------- */
 function enqueueListing(d) {
-  if (listings.some((x) => x.seq === d.seq)) return;
+  if (listings.some((x) => x.id === d.id)) return;
   listings.unshift(d);
-  if (listings.length > 400) listings.length = 400;
+  if (listings.length > 600) listings.length = 600;
   lastSeq = Math.max(lastSeq, d.seq);
+
   if (d.deal) {
     deals.unshift(d);
     if (deals.length > 200) deals.length = 200;
   }
-  pushTicker(d);
-  if (tab === "new") renderFeed();
-  if (d.deal) toast(d);
+
+  if (tab === "new" && matchesFilter(d)) {
+    const empty = wallSlots.findIndex((x) => !x);
+    if (empty >= 0) {
+      wallSlots[empty] = d;
+      renderWallSlot(empty, true);
+    } else {
+      wallQueue.push(d);
+      if (wallQueue.length > 300) wallQueue = wallQueue.slice(-300);
+    }
+    updateWallMeta();
+  }
+
+  if (d.deal) {
+    if (tab === "deals") renderFeed();
+    toast(d);
+  }
 }
 
 function enqueueDeal(d) {
@@ -296,7 +495,15 @@ function enqueueDeal(d) {
   if (deals.length > 200) deals.length = 200;
   lastDealSeq = Math.max(lastDealSeq, d.seq);
   const li = listings.find((x) => x.id === d.id);
-  if (li) { li.deal = true; li.comp = d.comp; li.profit = d.profit; }
+  if (li) {
+    li.deal = true;
+    li.comp = d.comp;
+    li.profit = d.profit;
+    li.comp_n = d.comp_n;
+    li.scored = true;
+    const idx = wallSlots.findIndex((x) => x && x.id === d.id);
+    if (idx >= 0) renderWallSlot(idx, false);
+  }
   if (tab === "deals") renderFeed();
   toast(d);
 }
@@ -308,24 +515,25 @@ async function syncScores() {
   syncing = true;
   try {
     const [ls, ds] = await Promise.all([
-      api("/api/listings?limit=300"),
+      api("/api/listings?limit=500"),
       api("/api/deals?section=live&limit=200"),
     ]);
-    let changed = false;
+    const changed = new Set();
     const byId = new Map(listings.map((d) => [d.id, d]));
     for (const inc of ls) {
       const cur = byId.get(inc.id);
       if (!cur) continue;
-      if (cur.scored !== inc.scored || cur.comp !== inc.comp || cur.profit !== inc.profit) {
+      if (cur.scored !== inc.scored || cur.comp !== inc.comp || cur.profit !== inc.profit ||
+          cur.comp_n !== inc.comp_n || cur.deal !== inc.deal) {
         Object.assign(cur, inc);
-        changed = true;
+        changed.add(inc.id);
       }
     }
     const known = new Set(listings.map((d) => d.id));
     const missing = ls.filter((d) => !known.has(d.id));
     if (missing.length) {
-      listings = [...missing, ...listings].slice(0, 400);
-      changed = true;
+      listings = [...missing, ...listings].slice(0, 600);
+      for (const d of missing) changed.add(d.id);
     }
     const knownDeals = new Set(deals.map((d) => d.seq));
     const newDeals = ds.filter((d) => !knownDeals.has(d.seq));
@@ -333,11 +541,24 @@ async function syncScores() {
       deals = [...newDeals, ...deals].sort((a, b) => b.seq - a.seq).slice(0, 200);
       for (const d of newDeals) {
         const li = listings.find((x) => x.id === d.id);
-        if (li) { li.deal = true; li.comp = d.comp; li.profit = d.profit; }
+        if (li) {
+          li.deal = true;
+          li.comp = d.comp;
+          li.profit = d.profit;
+          li.comp_n = d.comp_n;
+          li.scored = true;
+        }
       }
-      changed = true;
     }
-    if (changed && tab !== "old") renderFeed();
+    if (tab === "new") {
+      for (let i = 0; i < WALL_SIZE; i++) {
+        const d = wallSlots[i];
+        if (d && changed.has(d.id)) renderWallSlot(i, false);
+      }
+      updateWallMeta();
+    } else if (tab === "deals" && newDeals.length) {
+      renderFeed();
+    }
   } catch {}
   finally {
     syncing = false;
@@ -352,7 +573,7 @@ function toast(d) {
   a.rel = "noopener";
   a.innerHTML = `
     <div>
-      <span class="toast-kicker">DEAL · ${esc(d.brand || "sans marque")}</span>
+      <span class="toast-kicker">BON DEAL · ${esc(d.brand || "sans marque")}</span>
       <span class="toast-title">${esc(d.title)}</span>
     </div>
     <span class="toast-profit">+${fmtEUR.format(d.profit)}</span>`;
@@ -411,6 +632,7 @@ async function setTab(next) {
   $("#old-section").classList.toggle("hidden", next !== "old");
   $("#deals").classList.toggle("hidden", next === "old");
   if (next === "old") renderOld();
+  else if (next === "new") renderWall(false);
   else renderFeed();
 }
 
@@ -432,7 +654,8 @@ function wire() {
 
   $("#filter").addEventListener("input", (e) => {
     filterText = e.target.value.trim();
-    renderFeed();
+    if (tab === "new") renderWall(true);
+    else renderFeed();
   });
 
   $("#toggle").addEventListener("click", () => (state.running ? stopHunt() : startHunt()));
@@ -464,6 +687,7 @@ function wire() {
   setInterval(() => {
     if (state.running) renderState();
   }, 1000);
+  setInterval(tickWall, 1000);
   setInterval(syncScores, 12000);
 }
 
@@ -475,7 +699,7 @@ function wire() {
   try {
     const [s, ls, ds, olds] = await Promise.all([
       api("/api/state"),
-      api("/api/listings?limit=300"),
+      api("/api/listings?limit=500"),
       api("/api/deals?section=live&limit=200"),
       api("/api/deals?section=old&limit=40"),
     ]);
@@ -486,13 +710,11 @@ function wire() {
     oldDeals = olds;
     if (ls.length) lastSeq = Math.max(...ls.map((d) => d.seq));
     if (ds.length) lastDealSeq = Math.max(...ds.map((d) => d.seq));
-    const tick = [...ls].reverse().slice(0, 8);
-    tick.forEach(pushTicker);
     renderState();
-    renderFeed();
+    renderWall(true);
     renderOld();
   } catch (e) {
     console.error(e);
-    renderFeed();
+    renderWall(true);
   }
 })();

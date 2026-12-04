@@ -70,15 +70,14 @@
       </div>
     </div>
 
-    <div class="row">
-      <div class="field">
-        <label for="min-profit">Profit min €</label>
-        <input id="min-profit" type="number" min="0" value="8">
-      </div>
-      <div class="field">
-        <label for="pages">Pages à scanner</label>
-        <input id="pages" type="number" min="1" max="10" value="1">
-      </div>
+    <div class="field">
+      <label for="min-profit">Profit min €</label>
+      <input id="min-profit" type="number" min="0" value="8">
+      <p class="hint">Un deal exige au moins 5 annonces similaires (même marque + même type).</p>
+    </div>
+    <div class="field">
+      <label for="pages">Pages à scanner</label>
+      <input id="pages" type="number" min="1" max="10" value="1">
     </div>
 
     <div class="row">
@@ -144,19 +143,15 @@
 
     <div class="feed-head">
       <div class="tabs" id="tabs">
-        <button data-tab="new" class="active">Nouvelles annonces</button>
+        <button data-tab="new" class="active">Flux continu</button>
         <button data-tab="deals">Deals</button>
         <button data-tab="old">24 h +</button>
       </div>
       <div class="feed-tools">
         <input id="filter" class="filter-input" placeholder="Filtrer marque, titre…">
+        <span class="wall-meta" id="wall-meta">10 à l'écran · 1 / s</span>
         <span class="count" id="feed-count">0</span>
       </div>
-    </div>
-
-    <div class="ticker" id="ticker">
-      <span class="ticker-label">FLUX</span>
-      <div class="ticker-track" id="ticker-track"></div>
     </div>
 
     <div class="deals" id="deals"></div>
